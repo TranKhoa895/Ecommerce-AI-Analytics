@@ -1,98 +1,91 @@
 import sqlite3
-import pandas as pd 
-import numpy as np 
-import mlflow 
+
+import numpy as np
+import mlflow
 import mlflow.lightgbm
-import lightgbm as lgb 
+import lightgbm as lgb
 from sklearn.model_selection import TimeSeriesSplit
-from sklearn.metrics import root_mean_squared_error, mean_absolute_error, r2_score
+from sklearn.metrics import root_mean_squared_error, mean_absolute_error
+
+from forecast_features import FEATURE_COLS, load_daily_revenue, build_features, wape
+
 
 def demand_forecasting(db_path='ecommerce.db'):
     # 1. Cấu hình Tracking URI và Experiment trên MLflow
     mlflow.set_tracking_uri("sqlite:///mlflow.db")
     mlflow.set_experiment("3.2_Demand_Forecasting_LightGBM")
 
-    # 2. Tải dữ liệu chuỗi thời gian từ Feature Store
+    # 2. Tải tổng doanh thu theo ngày từ Feature Store và tạo đặc trưng
     conn = sqlite3.connect(db_path)
-    df = pd.read_sql_query("""
-        SELECT Date, Daily_Revenue, lag_1, lag_7, lag_30, rolling_mean_7, rolling_mean_30
-        FROM time_series_features
-        ORDER BY Date
-    """, conn)
+    daily_revenue = load_daily_revenue(conn)
     conn.close()
 
-    # 3. Làm sạch các dòng chứa giá trị NaN do tạo Lags/Rolling
-    df = df.dropna().reset_index(drop=True)
+    # Bỏ các ngày đầu chuỗi chưa đủ 30 ngày lịch sử để tạo lag_30
+    df = build_features(daily_revenue)
 
-    X = df[['lag_1', 'lag_7', 'lag_30', 'rolling_mean_7', 'rolling_mean_30']]
-    # Áp dụng log1p biến đổi doanh thu giảm ảnh hưởng của nhiễu bùng nổ (Outliers)
-    y = np.log1p(df['Daily_Revenue'])
+    X = df[FEATURE_COLS]
+    # Dự báo trực tiếp doanh thu (không dùng log1p): khoảng 18% số ngày có doanh thu bằng 0
+    # (hầu hết là thứ Bảy), biến đổi log làm mô hình dự báo lệch thấp khi đưa về thang gốc.
+    y = df['Daily_Revenue']
 
-    # 4. Khởi tạo TimeSeriesSplit (3 Folds)
+    # 3. Kiểm định theo thời gian (3 folds): luôn huấn luyện trên quá khứ, kiểm tra trên tương lai
     tscv = TimeSeriesSplit(n_splits=3)
 
     params = {
-        'objective': 'regression', 
-        'metric' : 'rmse',
-        'learning_rate': 0.05, 
-        'num_leaves': 15, 
+        'objective': 'regression',
+        'metric': 'rmse',
+        'learning_rate': 0.05,
+        'num_leaves': 15,
         'max_depth': 4,
-        'random_stae': 42,
-        'verbose': -1
+        'random_state': 42,
+        'verbose': -1,
     }
 
-    rmse_list, mae_list, r2_list = [], [], []
+    scores = {'rmse': [], 'mae': [], 'wape': []}
+    base_scores = {'mae': [], 'wape': []}  # baseline: doanh thu hôm nay = cùng thứ tuần trước (lag_7)
 
-    with mlflow.start_run(run_name="LightGBM_Log1p_TimeSeriesSplit"):
-        for fold, (train_idx, val_idx) in enumerate(tscv.split(X)):
+    with mlflow.start_run(run_name="LightGBM_TotalDailyRevenue_TimeSeriesSplit"):
+        for train_idx, val_idx in tscv.split(X):
             X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
             y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
 
             model = lgb.LGBMRegressor(**params)
             model.fit(X_train, y_train)
 
-            # Dự báo trên tập Validation 
-            preds_log = model.predict(X_val)
+            preds = np.clip(model.predict(X_val), a_min=0, a_max=None)
 
-            # Khôi phục về giá trị doanh thu thực ($)
-            y_val_orig = np.expm1(y_val)
-            preds_orig = np.expm1(preds_log)
-            preds_orig = np.clip(preds_orig, a_min=0, a_max=None)
+            scores['rmse'].append(root_mean_squared_error(y_val, preds))
+            scores['mae'].append(mean_absolute_error(y_val, preds))
+            scores['wape'].append(wape(y_val, preds))
 
-            # Tính toán các chỉ số 
-            rmse = root_mean_squared_error(y_val_orig, preds_orig)
-            mae = mean_absolute_error(y_val_orig, preds_orig)
-            r2 = r2_score(y_val_orig, preds_orig)
+            base_preds = X_val['lag_7'].values
+            base_scores['mae'].append(mean_absolute_error(y_val, base_preds))
+            base_scores['wape'].append(wape(y_val, base_preds))
 
-            rmse_list.append(rmse)
-            mae_list.append(mae)
-            r2_list.append(r2)
+        avg = {k: float(np.mean(v)) for k, v in scores.items()}
+        base_avg = {k: float(np.mean(v)) for k, v in base_scores.items()}
 
-        avg_rmse = float(np.mean(rmse_list))
-        avg_mae = float(np.mean(mae_list))
-        avg_r2 = float(np.mean(r2_list))
-
-        # Log Parameters & Metrics lên MLflow 
+        # Log Parameters & Metrics lên MLflow
         mlflow.log_params(params)
+        mlflow.log_param("n_training_days", len(df))
+        mlflow.log_metric("avg_rmse", avg['rmse'])
+        mlflow.log_metric("avg_mae", avg['mae'])
+        mlflow.log_metric("avg_wape_pct", avg['wape'])
+        mlflow.log_metric("baseline_lag7_mae", base_avg['mae'])
+        mlflow.log_metric("baseline_lag7_wape_pct", base_avg['wape'])
 
-        mlflow.log_metric("avg_rmse", avg_rmse)
-        mlflow.log_metric("avg_mae", avg_mae)
-        mlflow.log_metric("avg_r2", avg_r2)
-
-        # 5. Huấn luyện mô hình trên toàn bộ dự liệu 
+        # 4. Huấn luyện mô hình cuối cùng trên toàn bộ dữ liệu
         final_model = lgb.LGBMRegressor(**params)
         final_model.fit(X, y)
-        mlflow.lightgbm.log_model(final_model, artifact_path="lightgbm_forecast_model")
+        mlflow.lightgbm.log_model(final_model, name="lightgbm_forecast_model")
 
-        print(f"Số lượng ngày huấn luyện: {len(df):,} ngày")
-        print(f"Average RMSE: ${avg_rmse:,.2f}")
-        print(f"Average MAE: ${avg_mae:,.2f}")
-        print(f"Average R2 Score: ${avg_r2:,.2f}")
+        print(f"Số ngày huấn luyện: {len(df):,} ngày "
+              f"({df.index.min().date()} -> {df.index.max().date()})")
+        print("Kết quả trung bình 3 folds (doanh thu tổng theo ngày):")
+        print(f"  LightGBM         | RMSE: {avg['rmse']:,.2f} | MAE: {avg['mae']:,.2f} | WAPE: {avg['wape']:.1f}%")
+        print(f"  Baseline (lag 7) | MAE: {base_avg['mae']:,.2f} | WAPE: {base_avg['wape']:.1f}%")
         print("Đã ghi nhận thành công mô hình Dự báo Nhu cầu lên MLflow!")
+
 
 if __name__ == "__main__":
     demand_forecasting()
-
-
-
-

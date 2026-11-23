@@ -30,39 +30,16 @@ def recommend_products(payload: RecommenderRequest):
 
 @app.post("/api/v1/segment-customer", response_model=RFMResponse)
 def segment_customer(payload: RFMRequest):
-    r = payload.recency
-    f = payload.frequency
-    m = payload.monetary
-
-    # 1. Tính điểm RFM Score (Thang điểm 1-3)
-    # Recency: Số ngày càng nhỏ điểm càng cao
-    r_score = 3 if r <= 15 else (2 if r <= 60 else 1)
-
-    # Frequency: Tần suất đặt hàng
-    f_score = 3 if f >= 10 else (2 if m >= 3 else 1)
-
-    # Monetary: Tổng tiền chi tiêu
-    m_score = 3 if m >= 1000 else (2 if m >= 200 else 1)
-
-    # 2. Phân loại 3 nhóm khách hàng 
-    # VIP/Champion: Mua gần đây (R >= 2) và (F=3 hoặc M=3)
-    if r_score >= 2 and (f_score == 3 or m_score == 3):
-        cluster_label = 1
-        cluster_name = "VIP/Champion"
-    # Inactive: Lâu không quay lại mua hàng (R=1)
-    elif r_score == 1:
-        cluster_label = 3
-        cluster_name = "Inactive"
-    # Regulars: Duy trì mua hàng ổn định
-    else: 
-        cluster_label = 2
-        cluster_name = "Regulars"
-    
+    try:
+        result = inference_service.predict_rfm_cluster(
+            payload.recency, payload.frequency, payload.monetary
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Lỗi Inference RFM: {str(e)}")
     return {
-        "recency": r,
-        "frequency": f,
-        "monetary": m,
-        "cluster_label": cluster_label,
-        "cluster_name": cluster_name
+        "recency": payload.recency,
+        "frequency": payload.frequency,
+        "monetary": payload.monetary,
+        **result,
     }
     

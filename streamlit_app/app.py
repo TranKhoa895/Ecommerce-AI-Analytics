@@ -105,7 +105,7 @@ with tab1:
 
 # TAB 2: DEMAND FORECASTING & SHAP EXPLAINABILITY
 with tab2:
-    st.header("📈 30-90 Days Revenue & Demand Forecast")
+    st.header("📈 30-Day Total Revenue Forecast")
 
     # Khởi tạo biến mặc định tránh lỗi NameError
     selected_sku = "Tất cả (Tổng Doanh Thu Toàn Sàn)"
@@ -123,11 +123,9 @@ with tab2:
         df_forecast[date_fc_col] = pd.to_datetime(df_forecast[date_fc_col])
 
         # Kiểm tra an toàn sự tồn tại của cột StockCode (Tránh KeyError)
+        # Dự báo hiện ở mức TỔNG doanh thu toàn sàn theo ngày (chưa dự báo theo từng SKU),
+        # nên chỉ có một lựa chọn trong danh sách.
         avail_skus = []
-        if 'StockCode' in df_forecast.columns:
-            avail_skus = sorted(df_forecast['StockCode'].dropna().astype(str).unique().tolist())
-        elif 'StockCode' in df_hist.columns:
-            avail_skus = sorted(df_hist['StockCode'].dropna().astype(str).unique().tolist())
 
         col_select, _ = st.columns([1.5, 1.5])
         with col_select:
@@ -161,14 +159,14 @@ with tab2:
         fig.add_trace(go.Scatter(
             x=df_fc_sub[date_fc_col].tail(60), 
             y=df_fc_sub[y_fc_col].tail(60), 
-            name="Dự báo (30-90 ngày tới)", 
+            name="Dự báo (30 ngày tới)", 
             line=dict(color='orange', dash='dash')
         ))
 
         fig.update_layout(
             title=chart_title, 
             xaxis_title="Ngày", 
-            yaxis_title="Doanh thu ($)", 
+            yaxis_title="Doanh thu (GBP)", 
             hovermode="x unified"
         )
         st.plotly_chart(fig, use_container_width=True)
@@ -189,10 +187,10 @@ with tab2:
         if selected_sku != "Tất cả (Tổng Doanh Thu Toàn Sàn)" and 'StockCode' in df_ts.columns:
             df_ts_clean = df_ts[df_ts['StockCode'].astype(str) == selected_sku].dropna().reset_index(drop=True)
             if df_ts_clean.empty:
-                df_ts_clean = df_ts.groupby('Date', as_index=False).sum(numeric_only=True).dropna().reset_index(drop=True)
+                df_ts_clean = df_ts.groupby('Date', as_index=False).sum(numeric_only=True, min_count=1).dropna().reset_index(drop=True)
         else:
             if 'Date' in df_ts.columns:
-                df_ts_clean = df_ts.groupby('Date', as_index=False).sum(numeric_only=True).dropna().reset_index(drop=True)
+                df_ts_clean = df_ts.groupby('Date', as_index=False).sum(numeric_only=True, min_count=1).dropna().reset_index(drop=True)
             else:
                 df_ts_clean = df_ts.dropna().reset_index(drop=True)
 
@@ -202,7 +200,7 @@ with tab2:
         if avail_features and len(df_ts_clean) > 5:
             X_train = df_ts_clean[avail_features]
             y_col = 'Daily_Revenue' if 'Daily_Revenue' in df_ts_clean.columns else df_ts_clean.columns[1]
-            y_train = np.log1p(df_ts_clean[y_col])
+            y_train = df_ts_clean[y_col]
 
             model_lgb = lgb.LGBMRegressor(learning_rate=0.05, num_leaves=15, max_depth=4, random_state=42, verbose=-1)
             model_lgb.fit(X_train, y_train)
