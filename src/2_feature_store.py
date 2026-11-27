@@ -1,14 +1,22 @@
 '''
-STAGE 2: EDA & RFM ANALYSIS
+STAGE 2: LOCAL FEATURE STORE (KPI, RFM, TIME SERIES, RECOMMENDER)
 '''
 import sqlite3
-import pandas as pd 
-from pathlib import Path
+import pandas as pd
+import numpy as np
 import logging
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+
+def tercile_score(s, higher_is_better=True):
+    """Chấm điểm 1-3 theo tercile của giá trị, giữ các giá trị bằng nhau cùng một điểm."""
+    lo, hi = s.quantile([1/3, 2/3])
+    low, mid, high = (1, 2, 3) if higher_is_better else (3, 2, 1)
+    return np.select([s <= lo, s <= hi], [low, mid], default=high)
+
 
 class LocalFeatureStore:
     def __init__(self, db_path: str = 'ecommerce.db'):
@@ -28,7 +36,11 @@ class LocalFeatureStore:
         logging.info(f"Đã tải thành công {len(self.df):,} dòng dữ liệu.")
 
     def calculate_monthly_kpis(self) -> pd.DataFrame:
-        """Phân tích doanh thu và số lượng đơn hàng theo tháng."""
+        """Phân tích doanh thu và số lượng đơn hàng theo tháng.
+
+        Lưu ý: Unique_Customers chỉ đếm khách có CustomerID (khách vãng lai không được đếm);
+        tháng cuối (12/2011) chỉ có dữ liệu đến ngày 09.
+        """
         logging.info("Đang tính toán KPIs theo tháng...")
         self.df['YearMonth'] = self.df['InvoiceDate'].dt.to_period('M')
 
@@ -60,18 +72,18 @@ class LocalFeatureStore:
             'InvoiceDate': lambda x: (max_date - x.max()).days,
             # Frequency
             'InvoiceNo': 'nunique',
-            # Montary
+            # Monetary (doanh thu gộp, chưa trừ hàng trả)
             'Revenue': 'sum'
         }).reset_index()
 
         rfm.columns = ['CustomerID', 'Recency', 'Frequency', 'Monetary']
 
         # Tính điểm RFM (thang điểm 1 = Kém/Thấp, 2 = Trung bình, 3 = Tốt/Mới)
-        rfm['R_Score'] = pd.qcut(rfm['Recency'].rank(method='first'), 3, labels=[3, 2, 1])
-        rfm['F_Score'] = pd.qcut(rfm['Frequency'].rank(method='first'), 3, labels=[1, 2, 3])
-        rfm['M_Score'] = pd.qcut(rfm['Monetary'].rank(method='first'), 3, labels=[1, 2, 3])
+        rfm['R_Score'] = tercile_score(rfm['Recency'], higher_is_better=False)
+        rfm['F_Score'] = tercile_score(rfm['Frequency'])
+        rfm['M_Score'] = tercile_score(rfm['Monetary'])
 
-        # Phân nhóm khách hàng (dựa trên R và F)
+        # Phân nhóm khách hàng (dựa trên R, F và M)
         def segment_customer(row):
             r = int(row['R_Score'])
             f = int(row['F_Score'])
@@ -104,7 +116,7 @@ class LocalFeatureStore:
             Total_Orders=('InvoiceNo', 'nunique')
         ).reset_index()
 
-        daily_ts.rename(columns={'InvoiceDate': 'Date'}, inplace=True)
+        daily_ts = daily_ts.rename(columns={'InvoiceDate': 'Date'})
         daily_ts['Date'] = pd.to_datetime(daily_ts['Date'])
 
         # Đảm bảo chuỗi ngày liên tục (fill ngày thiếu bằng 0)
@@ -132,7 +144,7 @@ class LocalFeatureStore:
         return daily_ts
 
     # 3. RECOMMENDER FEATURES (Co-occurrence & TF-IDF)
-    def recommender_features(self) -> pd.DataFrame:
+    def recommender_features(self) -> None:
         logging.info("Đang xây dựng Recommender Features (Co-occurrence Matrix & TF-IDF)...")
         
         # Đảm bảo lấy đúng cột dữ liệu
@@ -143,8 +155,7 @@ class LocalFeatureStore:
         df_rec['StockCode'] = df_rec['StockCode'].astype(str).str.strip()
         df_rec['Description'] = df_rec['Description'].astype(str).str.strip()
 
-        # Bỏ các mã dịch vụ/phí không phải sản phẩm thật (POST, D, M, BANK CHARGES,...)
-        df_rec = df_rec[~df_rec['StockCode'].isin(['POST', 'D', 'M', 'BANK CHARGES', 'PADS', 'DOT'])]
+        # Các mã dịch vụ/phí (POST, D, M, BANK CHARGES,...) đã được loại ở bước 1 (1_data_processing.py)
 
         # A. Co-occurrance Matrix 
         basket = df_rec[['InvoiceNo', 'StockCode']].drop_duplicates()
@@ -171,12 +182,12 @@ class LocalFeatureStore:
         # Tính Cosine Similarity giữa các sản phẩm 
         cosine_sim = cosine_similarity(tfidf_matrix, tfidf_matrix)
 
-        # Chuyển ma trận Cosine Similarity thành bảng Top-5 sản phẩm tương đồng
+        # Chuyển ma trận Cosine Similarity thành bảng Top-10 sản phẩm tương đồng
         sim_list = []
         stock_codes = products['StockCode'].values
 
         for idx, row in enumerate(cosine_sim):
-            # Lấy top 5 sản phẩm tương đồng nhất (độ tương đồng < 0.99 để tránh trùng chính nó)
+            # Lấy 10 sản phẩm tương đồng nhất; chỉ giữ điểm trong khoảng (0.2, 0.99) để loại chính nó và các sản phẩm gần như trùng mô tả
             top_indices = row.argsort()[-10:][::-1]
             for top_idx in top_indices:
                 score = float(row[top_idx])
@@ -200,8 +211,8 @@ if __name__ == "__main__":
 
     # 1. KPIs theo tháng 
     monthly_summary  = fs.calculate_monthly_kpis()
-    print("\n BÁO CÁO DOANH THU HÀNG THÁNG (TOP 10)")
-    print(monthly_summary.head(10))
+    print("\n BÁO CÁO DOANH THU HÀNG THÁNG")
+    print(monthly_summary.to_string(index=False))
 
     # 2. User Features
     rfm_summary = fs.user_features()
@@ -213,8 +224,9 @@ if __name__ == "__main__":
 
     # 3. Time Series Features
     ts_df = fs.time_series_features()
-    print("\n TOP 5 NGÀY MỚI NHẤT")
-    print(ts_df.tail())
+    print("\n TOP 5 SKU CÓ DOANH THU CAO NHẤT TRONG NGÀY MỚI NHẤT")
+    latest = ts_df[ts_df['Date'] == ts_df['Date'].max()]
+    print(latest.nlargest(5, 'Daily_Revenue')[['StockCode', 'Date', 'Daily_Revenue', 'lag_1', 'rolling_mean_7']].to_string(index=False))
 
     # 4. Recommender Features
     fs.recommender_features()
